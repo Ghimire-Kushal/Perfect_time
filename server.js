@@ -100,14 +100,16 @@ function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
 
 async function verifyPassword(password, credentials) {
   const candidate = await scrypt(password, credentials.salt, 64);
-  const expected = Buffer.from(credentials.hash, "hex");
+  const storedHash = credentials.password_hash ?? credentials.hash;
+  if (typeof storedHash !== "string") throw new Error("Stored password hash is missing.");
+  const expected = Buffer.from(storedHash, "hex");
   return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
 }
 
 function validateSettings(input) {
   const targetMs = Number(input.target_ms);
   const toleranceMs = Number(input.tolerance_ms);
-  if (!Number.isFinite(targetMs) || targetMs < 10 || targetMs > MAX_TARGET_MS ||
+  if (!Number.isInteger(targetMs) || targetMs < 1_000 || targetMs > MAX_TARGET_MS || targetMs % 1_000 !== 0 ||
       !Number.isFinite(toleranceMs) || toleranceMs < 0 || toleranceMs > MAX_TOLERANCE_MS ||
       !["fair", "host-assisted"].includes(input.mode) || typeof input.controls_enabled !== "boolean") {
     return null;
@@ -126,6 +128,14 @@ function createDatabase(filePath) {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'player')),
+      salt TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS game_sessions (
       id TEXT PRIMARY KEY,
       code TEXT NOT NULL UNIQUE,
@@ -143,6 +153,9 @@ function createDatabase(filePath) {
       bonus_pending INTEGER NOT NULL DEFAULT 0,
       bonus_participant TEXT,
       host_awarded INTEGER NOT NULL DEFAULT 0,
+      next_winner_user_id INTEGER,
+      next_winner_name TEXT,
+      round_player_user_id INTEGER,
       last_result_id INTEGER,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
@@ -164,6 +177,7 @@ function createDatabase(filePath) {
       outcome TEXT NOT NULL,
       mode TEXT NOT NULL,
       host_awarded INTEGER NOT NULL DEFAULT 0,
+      user_id INTEGER REFERENCES users(id),
       target_ms INTEGER NOT NULL,
       tolerance_ms INTEGER NOT NULL,
       created_at INTEGER NOT NULL
@@ -175,6 +189,24 @@ function createDatabase(filePath) {
       created_at INTEGER NOT NULL
     );
   `);
+  const sessionColumns = new Set(db.pragma("table_info(game_sessions)").map((column) => column.name));
+  if (!sessionColumns.has("next_winner_user_id")) {
+    db.exec("ALTER TABLE game_sessions ADD COLUMN next_winner_user_id INTEGER");
+  }
+  if (!sessionColumns.has("next_winner_name")) {
+    db.exec("ALTER TABLE game_sessions ADD COLUMN next_winner_name TEXT");
+  }
+  if (!sessionColumns.has("round_player_user_id")) {
+    db.exec("ALTER TABLE game_sessions ADD COLUMN round_player_user_id INTEGER");
+  }
+  const resultColumns = new Set(db.pragma("table_info(results)").map((column) => column.name));
+  if (!resultColumns.has("user_id")) db.exec("ALTER TABLE results ADD COLUMN user_id INTEGER REFERENCES users(id)");
+
+  const legacyAdmin = db.prepare("SELECT salt, password_hash FROM admin_credentials WHERE id = 1").get();
+  if (legacyAdmin && !db.prepare("SELECT id FROM users WHERE role = 'admin'").get()) {
+    db.prepare("INSERT INTO users (username, role, salt, password_hash, created_at) VALUES ('admin', 'admin', ?, ?, ?)")
+      .run(legacyAdmin.salt, legacyAdmin.password_hash, Date.now());
+  }
   return db;
 }
 
@@ -184,8 +216,7 @@ function createGameServer(options = {}) {
   const server = require("node:http").createServer(app);
   const io = new Server(server, { serveClient: true, transports: ["websocket", "polling"] });
   const production = (options.nodeEnv || process.env.NODE_ENV) === "production";
-  const sessionSecret = options.sessionSecret || process.env.SESSION_SECRET;
-  if (!sessionSecret || sessionSecret.length < 32) throw new Error("SESSION_SECRET must contain at least 32 characters.");
+  const sessionSecret = options.sessionSecret || process.env.SESSION_SECRET || crypto.randomBytes(48).toString("hex");
 
   const sessionDbPath = path.join(path.dirname(options.dbPath || process.env.DB_PATH || path.join(__dirname, "data", "perfect-stop.sqlite")), "admin-sessions.sqlite");
   const adminSessionStore = new SQLiteSessionStore(sessionDbPath);
@@ -201,13 +232,18 @@ function createGameServer(options = {}) {
     session: db.prepare("SELECT * FROM game_sessions WHERE id = ?"),
     active: db.prepare("SELECT value FROM app_meta WHERE key = 'active_session_id'"),
     sessionByCode: db.prepare("SELECT * FROM game_sessions WHERE code = ?"),
+    user: db.prepare("SELECT * FROM users WHERE id = ?"),
+    userByName: db.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE"),
+    insertUser: db.prepare("INSERT INTO users (username, role, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?)"),
+    players: db.prepare("SELECT id, username, created_at FROM users WHERE role = 'player' ORDER BY username COLLATE NOCASE"),
     insertSession: db.prepare("INSERT INTO game_sessions (id, code, target_ms, tolerance_ms, mode, controls_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
     updateSession: db.prepare("UPDATE game_sessions SET target_ms = ?, tolerance_ms = ?, mode = ?, controls_enabled = ?, updated_at = ? WHERE id = ?"),
     setActive: db.prepare("INSERT INTO app_meta (key, value) VALUES ('active_session_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
     action: db.prepare("INSERT INTO admin_audit (action, details, created_at) VALUES (?, ?, ?)"),
     history: db.prepare(`SELECT r.id, r.participant, r.actual_ms, r.official_ms, r.adjustment_ms, r.outcome, r.mode,
-      r.host_awarded, r.target_ms, r.tolerance_ms, r.created_at, g.code AS session_code
-      FROM results r JOIN game_sessions g ON g.id = r.session_id ORDER BY r.id DESC LIMIT 100`),
+      r.host_awarded, r.target_ms, r.tolerance_ms, r.created_at, r.user_id, u.username, g.code AS session_code
+      FROM results r JOIN game_sessions g ON g.id = r.session_id LEFT JOIN users u ON u.id = r.user_id
+      ORDER BY r.id DESC LIMIT 100`),
     audit: db.prepare("SELECT action, details, created_at FROM admin_audit ORDER BY id DESC LIMIT 100"),
     latestResult: db.prepare("SELECT * FROM results WHERE id = ? AND session_id = ?"),
     result: db.prepare("SELECT * FROM results WHERE id = ?")
@@ -226,12 +262,16 @@ function createGameServer(options = {}) {
     if (!row) return null;
     return {
       id: row.id, code: row.code, target_ms: row.target_ms, tolerance_ms: row.tolerance_ms,
+      difficulty: row.tolerance_ms <= 25 ? "hard" : row.tolerance_ms <= 75 ? "medium" : "slow",
       mode: row.mode, controls_enabled: Boolean(row.controls_enabled), phase: row.phase,
       started_at: row.started_at, round_target_ms: row.round_target_ms,
       round_tolerance_ms: row.round_tolerance_ms, actual_ms: row.actual_ms,
       official_ms: row.official_ms, participant: row.participant,
       bonus_pending: Boolean(row.bonus_pending), bonus_participant: row.bonus_participant,
       host_awarded: Boolean(row.host_awarded),
+      next_winner_user_id: row.next_winner_user_id,
+      next_winner_name: row.next_winner_name,
+      round_player_user_id: row.round_player_user_id,
       updated_at: row.updated_at
     };
   }
@@ -260,7 +300,7 @@ function createGameServer(options = {}) {
     return statements.session.get(id);
   }
 
-  if (!statements.active.get()) insertSession({ target_ms: DEFAULT_TARGET_MS, tolerance_ms: 0, mode: "fair", controls_enabled: true });
+  if (!statements.active.get()) insertSession({ target_ms: DEFAULT_TARGET_MS, tolerance_ms: 75, mode: "fair", controls_enabled: true });
 
   app.disable("x-powered-by");
   if (production) app.set("trust proxy", 1);
@@ -272,10 +312,20 @@ function createGameServer(options = {}) {
   app.use(sessionMiddleware);
   io.engine.use(sessionMiddleware);
 
-  function requireAdmin(req, res, next) {
-    if (req.session && req.session.isAdmin === true) return next();
+  function requireRole(role) {
+    return (req, res, next) => {
+      if (req.session?.role === role) return next();
+      res.status(401).json({ error: "Authentication required." });
+    };
+  }
+
+  function requireSignedIn(req, res, next) {
+    if (req.session?.userId) return next();
     res.status(401).json({ error: "Authentication required." });
   }
+
+  const requireAdmin = requireRole("admin");
+  const requirePlayer = requireRole("player");
 
   function originCheck(req, res, next) {
     const origin = req.get("origin");
@@ -283,61 +333,134 @@ function createGameServer(options = {}) {
     next();
   }
 
+  function setupRequired() {
+    return !db.prepare("SELECT id FROM users WHERE role = 'admin'").get();
+  }
+
+  function validUsername(value) {
+    return typeof value === "string" && /^[A-Za-z0-9._-]{3,30}$/.test(value);
+  }
+
+  function establishSession(req, res, next, user) {
+    req.session.regenerate((error) => {
+      if (error) return next(error);
+      req.session.userId = user.id;
+      req.session.username = user.username;
+      req.session.role = user.role;
+      req.session.save((saveError) => {
+        if (saveError) return next(saveError);
+        res.json({ authenticated: true, username: user.username, role: user.role });
+      });
+    });
+  }
+
+  function isLoopback(address) {
+    return address === "::1" || address === "127.0.0.1" || address?.startsWith("::ffff:127.");
+  }
+
   const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false });
   const passwordChangeLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false });
   app.get("/health", (_req, res) => res.json({ ok: true }));
-  app.get("/api/auth/me", (req, res) => res.json({ authenticated: req.session.isAdmin === true }));
+  app.get("/api/auth/me", (req, res) => res.json({
+    authenticated: Boolean(req.session?.userId),
+    userId: req.session?.userId || null,
+    username: req.session?.username || null,
+    role: req.session?.role || null,
+    setupRequired: setupRequired(),
+    canResetAdmin: isLoopback(req.socket.remoteAddress)
+  }));
+  app.post("/api/auth/setup", originCheck, loginLimiter, async (req, res, next) => {
+    try {
+      if (!isLoopback(req.socket.remoteAddress)) return res.status(403).json({ error: "Create the first administrator from the host computer." });
+      if (!setupRequired()) return res.status(409).json({ error: "Administrator setup is already complete." });
+      const { username, password } = req.body || {};
+      if (!validUsername(username)) return res.status(400).json({ error: "Username must be 3–30 letters, numbers, dots, dashes, or underscores." });
+      if (typeof password !== "string" || password.length < 4 || password.length > 5) {
+        return res.status(400).json({ error: "Password must be 4 or 5 characters long." });
+      }
+      const credentials = await hashPassword(password);
+      if (!setupRequired()) return res.status(409).json({ error: "Administrator setup is already complete." });
+      const userId = statements.insertUser.run(username, "admin", credentials.salt, credentials.hash, Date.now()).lastInsertRowid;
+      audit("admin_account_created", { username });
+      establishSession(req, res, next, { id: userId, username, role: "admin" });
+    } catch (error) {
+      if (error.code === "SQLITE_CONSTRAINT_UNIQUE") return res.status(409).json({ error: "That username is already in use." });
+      next(error);
+    }
+  });
+  app.post("/api/auth/reset-admin", originCheck, loginLimiter, async (req, res, next) => {
+    try {
+      if (!isLoopback(req.socket.remoteAddress)) return res.status(403).json({ error: "Reset administrator access from the host computer." });
+      const admin = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get();
+      if (!admin) return res.status(409).json({ error: "No administrator account exists. Use first-time setup instead." });
+      const { username, password } = req.body || {};
+      if (!validUsername(username)) return res.status(400).json({ error: "Username must be 3–30 letters, numbers, dots, dashes, or underscores." });
+      if (typeof password !== "string" || password.length < 4 || password.length > 5) {
+        return res.status(400).json({ error: "Password must be 4 or 5 characters long." });
+      }
+      const credentials = await hashPassword(password);
+      db.prepare("UPDATE users SET username=?, salt=?, password_hash=? WHERE id=? AND role='admin'")
+        .run(username, credentials.salt, credentials.hash, admin.id);
+      adminSessionStore.db.prepare("DELETE FROM sessions").run();
+      for (const socket of io.sockets.sockets.values()) {
+        if (socket.data.role === "admin") socket.disconnect(true);
+      }
+      audit("admin_account_recovered", { username });
+      establishSession(req, res, next, { id: admin.id, username, role: "admin" });
+    } catch (error) {
+      if (error.code === "SQLITE_CONSTRAINT_UNIQUE") return res.status(409).json({ error: "That username is already in use." });
+      next(error);
+    }
+  });
   app.post("/api/auth/login", originCheck, loginLimiter, async (req, res, next) => {
     try {
-      const password = req.body && req.body.password;
-      const stored = db.prepare("SELECT salt, password_hash FROM admin_credentials WHERE id = 1").get();
-      if (typeof password !== "string" || !stored || !(await verifyPassword(password, { salt: stored.salt, hash: stored.password_hash }))) {
-        return res.status(401).json({ error: "Incorrect password." });
+      const { username, password } = req.body || {};
+      const user = validUsername(username) ? statements.userByName.get(username) : null;
+      if (typeof password !== "string" || !user ||
+          !(await verifyPassword(password, { salt: user.salt, password_hash: user.password_hash }))) {
+        return res.status(401).json({ error: "Incorrect username or password." });
       }
-      req.session.regenerate((error) => {
-        if (error) return next(error);
-        req.session.isAdmin = true;
-        req.session.save((saveError) => {
-          if (saveError) return next(saveError);
-          res.json({ authenticated: true });
-        });
-      });
+      establishSession(req, res, next, user);
     } catch (error) {
       next(error);
     }
   });
-  app.post("/api/auth/password", originCheck, requireAdmin, passwordChangeLimiter, async (req, res, next) => {
+  app.post("/api/auth/password", originCheck, requireSignedIn, passwordChangeLimiter, async (req, res, next) => {
     try {
       const { currentPassword, newPassword } = req.body || {};
       if (typeof currentPassword !== "string" || typeof newPassword !== "string") {
         return res.status(400).json({ error: "Enter your current and new passwords." });
       }
-      if (newPassword.length < 12 || newPassword.length > 256) {
-        return res.status(400).json({ error: "New password must be between 12 and 256 characters." });
+      if (newPassword.length < 4 || newPassword.length > 5) {
+        return res.status(400).json({ error: "New password must be 4 or 5 characters long." });
       }
-      const stored = db.prepare("SELECT salt, password_hash FROM admin_credentials WHERE id = 1").get();
-      if (!stored || !(await verifyPassword(currentPassword, { salt: stored.salt, hash: stored.password_hash }))) {
+      const stored = statements.user.get(req.session.userId);
+      if (!stored || !(await verifyPassword(currentPassword, { salt: stored.salt, password_hash: stored.password_hash }))) {
         return res.status(401).json({ error: "Current password is incorrect." });
       }
       const credentials = await hashPassword(newPassword);
-      db.prepare("UPDATE admin_credentials SET salt = ?, password_hash = ?, updated_at = ? WHERE id = 1")
-        .run(credentials.salt, credentials.hash, Date.now());
-      audit("admin_password_changed", {});
+      db.prepare("UPDATE users SET salt = ?, password_hash = ? WHERE id = ?")
+        .run(credentials.salt, credentials.hash, req.session.userId);
+      audit("password_changed", { username: req.session.username });
       res.json({ changed: true });
     } catch (error) {
       next(error);
     }
   });
-  app.post("/api/auth/logout", originCheck, requireAdmin, (req, res, next) => {
+  app.post("/api/auth/logout", originCheck, requireSignedIn, (req, res, next) => {
+    const userId = req.session.userId;
     req.session.destroy((error) => {
       if (error) return next(error);
+      for (const socket of io.sockets.sockets.values()) {
+        if (socket.data.userId === userId) socket.disconnect(true);
+      }
       res.clearCookie(SESSION_COOKIE, { httpOnly: true, sameSite: "strict", secure: production });
       res.json({ authenticated: false });
     });
   });
 
-  app.get("/api/game/current", (_req, res) => res.json({ game: toPublicState(currentSession()) }));
-  app.get("/api/game/:sessionId", (req, res) => {
+  app.get("/api/game/current", requireSignedIn, (_req, res) => res.json({ game: toPublicState(currentSession()) }));
+  app.get("/api/game/:sessionId", requireSignedIn, (req, res) => {
     const row = statements.session.get(req.params.sessionId);
     if (!row) return res.status(404).json({ error: "Game session not found." });
     res.json({ game: toPublicState(row) });
@@ -346,11 +469,28 @@ function createGameServer(options = {}) {
   app.get("/api/admin/session", requireAdmin, (_req, res) => res.json({ game: toPublicState(currentSession()) }));
   app.get("/api/admin/history", requireAdmin, (_req, res) => res.json({ results: statements.history.all() }));
   app.get("/api/admin/audit", requireAdmin, (_req, res) => res.json({ actions: statements.audit.all() }));
+  app.get("/api/admin/players", requireAdmin, (_req, res) => res.json({ players: statements.players.all() }));
+  app.post("/api/admin/players", originCheck, requireAdmin, async (req, res, next) => {
+    try {
+      const { username, password } = req.body || {};
+      if (!validUsername(username)) return res.status(400).json({ error: "Username must be 3–30 letters, numbers, dots, dashes, or underscores." });
+      if (typeof password !== "string" || password.length < 4 || password.length > 5) {
+        return res.status(400).json({ error: "Player password must be 4 or 5 characters long." });
+      }
+      const credentials = await hashPassword(password);
+      const result = statements.insertUser.run(username, "player", credentials.salt, credentials.hash, Date.now());
+      audit("player_account_created", { username, created_by: req.session.username });
+      res.status(201).json({ player: { id: result.lastInsertRowid, username } });
+    } catch (error) {
+      if (error.code === "SQLITE_CONSTRAINT_UNIQUE") return res.status(409).json({ error: "That username is already in use." });
+      next(error);
+    }
+  });
   app.post("/api/admin/sessions", originCheck, requireAdmin, (req, res) => {
     const previous = currentSession();
     const settings = validateSettings({
       target_ms: req.body?.target_ms ?? previous?.target_ms ?? DEFAULT_TARGET_MS,
-      tolerance_ms: req.body?.tolerance_ms ?? previous?.tolerance_ms ?? 0,
+      tolerance_ms: req.body?.tolerance_ms ?? previous?.tolerance_ms ?? 75,
       mode: req.body?.mode ?? previous?.mode ?? "fair",
       controls_enabled: req.body?.controls_enabled ?? true
     });
@@ -382,17 +522,18 @@ function createGameServer(options = {}) {
     res.json({ game: toPublicState(outcome.row), result: outcome.result || null });
   });
 
-  function commitResult(row, actualMs, participant, hostAwarded) {
+  function commitResult(row, actualMs, participant, hostAwarded, userId = null) {
     const targetMs = row.round_target_ms ?? row.target_ms;
     const toleranceMs = row.round_tolerance_ms ?? row.tolerance_ms;
     const outcome = hostAwarded ? "host-awarded" : isWinner(actualMs, targetMs, toleranceMs) ? "win" : "loss";
     const result = db.prepare(`
-      INSERT INTO results (session_id, participant, actual_ms, official_ms, outcome, mode, host_awarded, target_ms, tolerance_ms, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(row.id, participant || "Participant", actualMs, actualMs, outcome, row.mode, hostAwarded ? 1 : 0, targetMs, toleranceMs, Date.now());
+      INSERT INTO results (session_id, participant, actual_ms, official_ms, outcome, mode, host_awarded, user_id, target_ms, tolerance_ms, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(row.id, participant || "Participant", actualMs, actualMs, outcome, row.mode, hostAwarded ? 1 : 0, userId, targetMs, toleranceMs, Date.now());
     db.prepare(`
       UPDATE game_sessions SET phase = 'done', actual_ms = ?, official_ms = ?, participant = ?,
-        host_awarded = ?, bonus_pending = 0, bonus_participant = NULL, last_result_id = ?, updated_at = ? WHERE id = ?
+        host_awarded = ?, bonus_pending = 0, bonus_participant = NULL, next_winner_user_id = NULL,
+        next_winner_name = NULL, round_player_user_id = NULL, last_result_id = ?, updated_at = ? WHERE id = ?
     `).run(actualMs, actualMs, participant || "Participant", hostAwarded ? 1 : 0, result.lastInsertRowid, Date.now(), row.id);
     return statements.session.get(row.id);
   }
@@ -403,7 +544,7 @@ function createGameServer(options = {}) {
         if (row.phase === "running") return { error: "A round is already running." };
         const startsAt = Date.now() + 400;
         db.prepare(`UPDATE game_sessions SET phase='running', started_at=?, round_target_ms=target_ms, round_tolerance_ms=tolerance_ms,
-          actual_ms=NULL, official_ms=NULL, participant=NULL, host_awarded=0, updated_at=? WHERE id=?`)
+          actual_ms=NULL, official_ms=NULL, participant=NULL, host_awarded=0, round_player_user_id=NULL, updated_at=? WHERE id=?`)
           .run(startsAt, Date.now(), row.id);
         return { row: statements.session.get(row.id), action: "round_started", details: { starts_at: startsAt } };
       }
@@ -411,12 +552,12 @@ function createGameServer(options = {}) {
         if (row.phase !== "running") return { error: "No round is running." };
         const measured = Math.max(0, Date.now() - row.started_at);
         const participant = row.bonus_pending && row.bonus_participant ? row.bonus_participant : row.participant || "Participant";
-        const updated = commitResult(row, measured, participant, Boolean(row.bonus_pending));
+        const updated = commitResult(row, measured, participant, Boolean(row.bonus_pending || row.next_winner_user_id), row.next_winner_user_id);
         return { row: updated, action: "round_stopped_by_host", details: { measured_ms: measured } };
       }
       case "reset": {
         db.prepare(`UPDATE game_sessions SET phase='ready', started_at=NULL, actual_ms=NULL, official_ms=NULL, participant=NULL,
-          round_target_ms=target_ms, round_tolerance_ms=tolerance_ms, host_awarded=0, updated_at=? WHERE id=?`).run(Date.now(), row.id);
+          round_target_ms=target_ms, round_tolerance_ms=tolerance_ms, host_awarded=0, round_player_user_id=NULL, updated_at=? WHERE id=?`).run(Date.now(), row.id);
         return { row: statements.session.get(row.id), action: "round_reset", details: {} };
       }
       case "bonus-next": {
@@ -428,6 +569,21 @@ function createGameServer(options = {}) {
       case "bonus-cancel": {
         db.prepare("UPDATE game_sessions SET bonus_pending=0, bonus_participant=NULL, updated_at=? WHERE id=?").run(Date.now(), row.id);
         return { row: statements.session.get(row.id), action: "bonus_cancelled", details: {} };
+      }
+      case "award-next": {
+        if (row.phase === "running") return { error: "Set the next winner before the round starts." };
+        const userId = Number(body.user_id);
+        const player = Number.isInteger(userId) ? statements.user.get(userId) : null;
+        if (!player || player.role !== "player") return { error: "Select a valid player account." };
+        db.prepare("UPDATE game_sessions SET next_winner_user_id=?, next_winner_name=?, updated_at=? WHERE id=?")
+          .run(player.id, player.username, Date.now(), row.id);
+        return { row: statements.session.get(row.id), action: "next_winner_selected", details: { user_id: player.id, username: player.username } };
+      }
+      case "cancel-next-winner": {
+        if (row.phase === "running") return { error: "Reset the running round before changing its selected winner." };
+        db.prepare("UPDATE game_sessions SET next_winner_user_id=NULL, next_winner_name=NULL, updated_at=? WHERE id=?")
+          .run(Date.now(), row.id);
+        return { row: statements.session.get(row.id), action: "next_winner_cancelled", details: {} };
       }
       case "bonus-last":
       case "host-win": {
@@ -457,8 +613,8 @@ function createGameServer(options = {}) {
         return { row: statements.session.get(row.id), action: "official_result_adjusted", details: { result_id: row.last_result_id, previous_official_ms: result.official_ms, official_ms: officialMs, adjustment_ms: delta } };
       }
       case "reset-settings": {
-        db.prepare(`UPDATE game_sessions SET target_ms=?, tolerance_ms=0, mode='fair', controls_enabled=1, bonus_pending=0,
-          bonus_participant=NULL, updated_at=? WHERE id=?`).run(DEFAULT_TARGET_MS, Date.now(), row.id);
+        db.prepare(`UPDATE game_sessions SET target_ms=?, tolerance_ms=75, mode='fair', controls_enabled=1, bonus_pending=0,
+          bonus_participant=NULL, next_winner_user_id=NULL, next_winner_name=NULL, round_player_user_id=NULL, updated_at=? WHERE id=?`).run(DEFAULT_TARGET_MS, Date.now(), row.id);
         return { row: statements.session.get(row.id), action: "settings_reset", details: {} };
       }
       default:
@@ -471,7 +627,11 @@ function createGameServer(options = {}) {
   }
 
   io.use((socket, next) => {
-    if (socket.request.session?.isAdmin === true) socket.data.isAdmin = true;
+    const user = socket.request.session;
+    if (!user?.userId || !["admin", "player"].includes(user.role)) return next(new Error("Authentication required."));
+    socket.data.userId = user.userId;
+    socket.data.username = user.username;
+    socket.data.role = user.role;
     next();
   });
   io.on("connection", (socket) => {
@@ -483,6 +643,7 @@ function createGameServer(options = {}) {
       callback?.({ server_time: Date.now(), client_sent: Number(payload?.client_sent) || 0 });
     });
     socket.on("player:join", (payload, callback) => {
+      if (!["player", "admin"].includes(socket.data.role)) return acknowledge(callback, { ok: false, error: "Sign-in required." });
       const row = typeof payload?.session_id === "string" ? statements.session.get(payload.session_id) : currentSession();
       if (!row) return acknowledge(callback, { ok: false, error: "Game session not found." });
       if (socket.data.playerSessionId) socket.leave(socket.data.playerSessionId);
@@ -492,7 +653,7 @@ function createGameServer(options = {}) {
       acknowledge(callback, { ok: true, game: toPublicState(row) });
     });
     socket.on("admin:join", (payload, callback) => {
-      if (!socket.data.isAdmin) return acknowledge(callback, { ok: false, error: "Authentication required." });
+      if (socket.data.role !== "admin") return acknowledge(callback, { ok: false, error: "Administrator sign-in required." });
       const row = payload?.session_id ? statements.session.get(payload.session_id) : currentSession();
       if (!row) return acknowledge(callback, { ok: false, error: "Game session not found." });
       if (socket.data.adminSessionId) socket.leave(`admin:${socket.data.adminSessionId}`);
@@ -502,33 +663,50 @@ function createGameServer(options = {}) {
     });
     socket.on("player:start", (payload, callback) => {
       const row = statements.session.get(payload?.session_id);
+      if (socket.data.role !== "player") return acknowledge(callback, { ok: false, error: "Player sign-in required." });
       if (!row || !row.controls_enabled) return acknowledge(callback, { ok: false, error: "Player controls are disabled." });
+      if (row.next_winner_user_id && row.next_winner_user_id !== socket.data.userId) {
+        return acknowledge(callback, { ok: false, error: `The host selected ${row.next_winner_name} for the next round.` });
+      }
       const outcome = runAdminAction(row, { action: "start" });
       if (outcome.error) return acknowledge(callback, { ok: false, error: outcome.error });
+      db.prepare("UPDATE game_sessions SET round_player_user_id=? WHERE id=?").run(socket.data.userId, row.id);
+      outcome.row = statements.session.get(row.id);
       publish(outcome.row);
       acknowledge(callback, { ok: true, game: toPublicState(outcome.row) });
     });
     socket.on("player:stop", (payload, callback) => {
       const row = statements.session.get(payload?.session_id);
       const elapsed = Number(payload?.elapsed_ms);
+      if (socket.data.role !== "player") return acknowledge(callback, { ok: false, error: "Player sign-in required." });
       if (!row || row.phase !== "running" || !row.controls_enabled) return acknowledge(callback, { ok: false, error: "Round is not accepting player stops." });
       if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > MAX_TARGET_MS * 10) return acknowledge(callback, { ok: false, error: "Invalid stopping time." });
-      const participantName = row.bonus_pending && row.bonus_participant ? row.bonus_participant : cleanName(payload?.participant) || "Participant";
-      const updated = commitResult(row, elapsed, participantName, Boolean(row.bonus_pending));
+      if (row.round_player_user_id && row.round_player_user_id !== socket.data.userId) {
+        return acknowledge(callback, { ok: false, error: "This round was started by another player." });
+      }
+      if (row.next_winner_user_id && row.next_winner_user_id !== socket.data.userId) {
+        return acknowledge(callback, { ok: false, error: `The host selected ${row.next_winner_name} for the next round.` });
+      }
+      const hostAwarded = Boolean(row.bonus_pending || row.next_winner_user_id === socket.data.userId);
+      const updated = commitResult(row, elapsed, socket.data.username, hostAwarded, socket.data.userId);
       publish(updated);
       io.to(`admin:${row.id}`).emit("admin:history-changed");
       acknowledge(callback, { ok: true, game: toPublicState(updated) });
     });
     socket.on("player:reset", (payload, callback) => {
       const row = statements.session.get(payload?.session_id);
+      if (socket.data.role !== "player") return acknowledge(callback, { ok: false, error: "Player sign-in required." });
       if (!row || !row.controls_enabled) return acknowledge(callback, { ok: false, error: "Player controls are disabled." });
+      if (row.phase === "running" && row.round_player_user_id && row.round_player_user_id !== socket.data.userId) {
+        return acknowledge(callback, { ok: false, error: "Only the player who started this round can reset it." });
+      }
       const outcome = runAdminAction(row, { action: "reset" });
       if (outcome.error) return acknowledge(callback, { ok: false, error: outcome.error });
       publish(outcome.row);
       acknowledge(callback, { ok: true, game: toPublicState(outcome.row) });
     });
     socket.on("admin:action", (body, callback) => {
-      if (!socket.data.isAdmin) return acknowledge(callback, { ok: false, error: "Authentication required." });
+      if (socket.data.role !== "admin") return acknowledge(callback, { ok: false, error: "Administrator sign-in required." });
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         return acknowledge(callback, { ok: false, error: "Invalid administrative command." });
       }
@@ -549,8 +727,23 @@ function createGameServer(options = {}) {
   app.get("/responsive.css", (_req, res) => res.sendFile(path.join(__dirname, "responsive.css")));
   app.get("/player.js", (_req, res) => res.sendFile(path.join(__dirname, "player.js")));
   app.get("/admin.js", (_req, res) => res.sendFile(path.join(__dirname, "admin.js")));
-  app.get("/", (_req, res) => res.sendFile(path.join(__dirname, "index.html")));
-  app.get("/admin", (_req, res) => res.sendFile(path.join(__dirname, "admin.html")));
+  app.get("/game-logic.js", (_req, res) => res.sendFile(path.join(__dirname, "game-logic.js")));
+  app.get("/login.js", (_req, res) => res.sendFile(path.join(__dirname, "login.js")));
+  app.get("/login", (_req, res) => res.sendFile(path.join(__dirname, "login.html")));
+  app.get("/", (req, res) => {
+    if (req.session?.role === "admin") return res.redirect("/admin");
+    if (req.session?.role !== "player") return res.sendFile(path.join(__dirname, "login.html"));
+    res.sendFile(path.join(__dirname, "index.html"));
+  });
+  app.get("/screen", (req, res) => {
+    if (!req.session?.userId) return res.redirect("/login");
+    res.sendFile(path.join(__dirname, "index.html"));
+  });
+  app.get("/admin", (req, res) => {
+    if (req.session?.role === "player") return res.redirect("/");
+    if (req.session?.role !== "admin") return res.sendFile(path.join(__dirname, "login.html"));
+    res.sendFile(path.join(__dirname, "admin.html"));
+  });
   app.use((error, _req, res, _next) => {
     console.error("Request failed:", error);
     res.status(500).json({ error: "The server could not complete the request." });
@@ -568,30 +761,25 @@ function createGameServer(options = {}) {
 }
 
 async function bootstrapAdmin(db, password) {
-  const existing = db.prepare("SELECT id FROM admin_credentials WHERE id=1").get();
+  const existing = db.prepare("SELECT id FROM users WHERE role='admin'").get();
   if (existing) return;
-  if (typeof password !== "string" || password.length < 12) {
-    throw new Error("Set ADMIN_PASSWORD to a password of at least 12 characters before starting the server.");
+  if (typeof password !== "string" || password.length < 4 || password.length > 5) {
+    throw new Error("Administrator password must be 4 or 5 characters long.");
   }
   const credentials = await hashPassword(password);
-  db.prepare("INSERT INTO admin_credentials (id, salt, password_hash, updated_at) VALUES (1, ?, ?, ?)")
+  db.prepare("INSERT INTO users (username, role, salt, password_hash, created_at) VALUES ('admin', 'admin', ?, ?, ?)")
     .run(credentials.salt, credentials.hash, Date.now());
 }
 
 async function main() {
   const db = createDatabase(process.env.DB_PATH || path.join(__dirname, "data", "perfect-stop.sqlite"));
-  try {
-    await bootstrapAdmin(db, process.env.ADMIN_PASSWORD);
-  } catch (error) {
-    db.close();
-    throw error;
-  }
   const appServer = createGameServer({ db });
   const port = Number(process.env.PORT || 8000);
   const host = process.env.HOST || "0.0.0.0";
   appServer.server.listen(port, host, () => {
     console.log(`Perfect Stop Challenge listening on http://${host}:${port}`);
-    console.log(`Admin dashboard: http://localhost:${port}/admin`);
+    console.log(`Open http://localhost:${port} on this computer to set up the administrator account.`);
+    console.log("Players on the same Wi-Fi can sign in after the host creates their accounts.");
   });
   const shutdown = () => appServer.close().then(() => process.exit(0), (error) => {
     console.error("Shutdown failed:", error);

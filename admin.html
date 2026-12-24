@@ -4,97 +4,104 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#10111b">
-  <title>Host dashboard · Perfect Stop</title>
+  <title>Admin dashboard · Perfect Stop</title>
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/responsive.css">
   <script src="/socket.io/socket.io.js" defer></script>
+  <script src="/game-logic.js" defer></script>
   <script src="/admin.js" defer></script>
 </head>
 <body class="admin-page">
   <div class="shell admin-shell">
     <header class="topbar">
-      <a class="brand" href="/" aria-label="Perfect Stop player screen"><span class="mark" aria-hidden="true"></span>Perfect Stop <span class="brand-sub">HOST</span></a>
+      <a class="brand" href="/admin" aria-label="Perfect Stop admin dashboard"><span class="mark" aria-hidden="true"></span>Perfect Stop <span class="brand-sub">ADMIN</span></a>
       <div class="top-actions">
-        <span id="connection" class="connection"><i></i>Connecting</span>
-        <a class="quiet" href="/" target="_blank" rel="noopener">Player screen ↗</a>
+        <span id="connection" class="connection"><i></i><span>Connecting</span></span>
+        <a class="quiet" href="/screen" target="_blank" rel="noopener">Player screen ↗</a>
+        <button id="logout" class="quiet" type="button">Sign out</button>
       </div>
     </header>
     <main>
-      <section id="login-view" class="login-view">
-        <form id="login-form" class="panel login-panel">
-          <p class="eyebrow">PRIVATE HOST ACCESS</p>
-          <h1>Host dashboard</h1>
-          <p class="muted">Sign in to manage live rounds and results.</p>
-          <label>Administrator password<input id="password" type="password" autocomplete="current-password" required></label>
-          <button class="button button-primary full-width" type="submit">Sign in</button>
-          <p id="login-error" class="feedback" aria-live="polite"></p>
-        </form>
-      </section>
-      <section id="dashboard" class="dashboard hidden">
+      <section id="dashboard" class="dashboard">
         <div class="dashboard-heading">
-          <div><p class="eyebrow">LIVE EVENT CONTROL</p><h1>Host dashboard</h1></div>
-          <button id="logout" class="quiet">Sign out</button>
+          <div><p class="eyebrow">LIVE EVENT CONTROL</p><h1>Admin dashboard</h1></div>
+          <span class="session-code">Admin <strong id="admin-name"></strong></span>
         </div>
         <div class="dashboard-grid">
           <section class="panel current-panel">
-            <div class="panel-heading"><div><p class="eyebrow">CURRENT SESSION</p><h2 id="session-name">Loading…</h2></div><span id="session-code" class="session-code">------</span></div>
+            <div class="panel-heading"><div><p class="eyebrow">LIVE ROUND</p><h2>Game session</h2></div><span id="session-code" class="session-code">------</span></div>
             <div id="host-timer" class="host-timer">00.00</div>
             <div class="host-round-row"><span id="round-status" class="status-pill">Ready</span><span id="host-target" class="muted">Target 10.00s</span></div>
             <div class="button-row">
-              <button id="remote-start" class="button button-primary">Start round</button>
-              <button id="remote-stop" class="button button-stop">Stop round</button>
-              <button id="remote-reset" class="button button-secondary">Reset</button>
+              <button id="remote-start" class="button button-primary" type="button">Start round</button>
+              <button id="remote-stop" class="button button-stop" type="button">Stop round</button>
+              <button id="remote-reset" class="button button-secondary" type="button">Reset</button>
             </div>
-            <div class="divider"></div>
-            <div class="button-row"><button id="new-session" class="button button-secondary">＋ New game session</button><button id="reset-settings" class="button button-secondary">Reset settings</button></div>
+            <p id="current-result" class="feedback" aria-live="polite"></p>
           </section>
           <section class="panel">
-            <p class="eyebrow">ROUND SETTINGS</p><h2>Game rules</h2>
+            <p class="eyebrow">ROUND SETTINGS</p><h2>Target and difficulty</h2>
             <div class="fields">
-              <label>Target time (seconds)<input id="target" type="number" min="0.01" max="3600" step="0.01" value="10"></label>
-              <label>Winning tolerance (± seconds)<input id="tolerance" type="number" min="0" max="10" step="0.01" value="0"></label>
+              <label>Target time (whole seconds)<input id="target" type="number" min="1" max="3600" step="1" value="10" required></label>
+              <label>Difficulty
+                <select id="difficulty">
+                  <option value="slow">Slow · ±150 ms</option>
+                  <option value="medium" selected>Medium · ±75 ms</option>
+                  <option value="hard">Hard · ±25 ms</option>
+                </select>
+              </label>
               <label>Game mode<select id="mode"><option value="fair">Fair Mode</option><option value="host-assisted">Host-Assisted Mode</option></select></label>
               <label class="toggle-label">Player controls<input id="controls-enabled" type="checkbox" checked></label>
             </div>
-            <div class="preset-row"><button class="chip" data-target="5">5s</button><button class="chip" data-target="10">10s</button><button class="chip" data-target="15">15s</button><button class="chip" data-target="30">30s</button><button class="chip" data-target="50">50s</button><button class="chip" data-target="60">60s</button></div>
-            <button id="save-settings" class="button button-secondary">Save settings</button><p id="settings-message" class="feedback" aria-live="polite"></p>
-          </section>
-          <section class="panel">
-            <p class="eyebrow">PARTICIPANT & BONUS</p><h2>Host award</h2>
-            <label>Selected participant<input id="participant" type="text" maxlength="60" placeholder="Participant name"></label>
-            <div class="button-row bonus-buttons"><button id="bonus-next" class="button button-primary">Award next stop</button><button id="bonus-last" class="button button-secondary">Award last result</button><button id="bonus-cancel" class="button button-secondary button-danger">Cancel pending bonus</button></div>
-            <p id="bonus-status" class="feedback" aria-live="polite">No bonus pending.</p>
-          </section>
-          <section class="panel">
-            <p class="eyebrow">OFFICIAL RESULT</p><h2>Correct a result</h2>
-            <p class="muted">Host-Assisted Mode only. The participant’s actual measurement is preserved separately.</p>
-            <div class="fields adjustment-fields">
-              <label>Official time (milliseconds)<input id="official-time" type="number" min="0" max="3600000" step="0.001" placeholder="e.g. 10004"></label>
-              <label>Participant<input id="result-participant" type="text" maxlength="60" placeholder="Participant name"></label>
+            <div class="preset-row">
+              <button class="chip" data-target="5" type="button">5 seconds</button>
+              <button class="chip" data-target="10" type="button">10 seconds</button>
+              <button class="chip" data-target="15" type="button">15 seconds</button>
+              <button class="chip" data-target="30" type="button">30 seconds</button>
             </div>
-            <div class="button-row"><button id="adjust-result" class="button button-secondary">Set official result</button><button id="admin-win" class="button button-secondary">Award host win</button></div>
-            <p id="result-message" class="feedback" aria-live="polite"></p>
+            <button id="save-settings" class="button button-secondary" type="button">Save settings</button>
+            <p id="settings-message" class="feedback" aria-live="polite"></p>
+          </section>
+          <section class="panel">
+            <p class="eyebrow">ANNOUNCED HOST AWARD</p><h2>Choose the next winner</h2>
+            <p class="muted">The selected account gets the next round's win regardless of stop time. The player screen and results will clearly mark it “Host-awarded.”</p>
+            <label>Player account<select id="next-winner-player"></select></label>
+            <div class="button-row">
+              <button id="award-next" class="button button-primary" type="button">Set as next winner</button>
+              <button id="cancel-next-winner" class="button button-secondary button-danger" type="button">Clear selection</button>
+            </div>
+            <p id="winner-status" class="feedback" aria-live="polite"></p>
+          </section>
+          <section class="panel">
+            <p class="eyebrow">PLAYER ACCOUNTS</p><h2>Create a player login</h2>
+            <form id="create-player-form" class="fields">
+              <label>Username<input id="new-player-username" type="text" minlength="3" maxlength="30" autocomplete="off" required></label>
+              <label>Player password (4–5 characters)<input id="new-player-password" type="password" minlength="4" maxlength="5" autocomplete="new-password" required></label>
+              <div><button class="button button-secondary" type="submit">Create player account</button></div>
+            </form>
+            <p id="player-message" class="feedback" aria-live="polite"></p>
+            <div class="table-wrap"><table><thead><tr><th>Player accounts</th><th>Created</th></tr></thead><tbody id="players"></tbody></table></div>
           </section>
         </div>
         <section class="panel history-panel">
-          <div class="panel-heading"><div><p class="eyebrow">SESSION LOG</p><h2>Previous results</h2></div><button id="refresh-history" class="quiet">Refresh</button></div>
-          <div class="table-wrap"><table><thead><tr><th>Session</th><th>Participant</th><th>Actual</th><th>Official</th><th>Result</th><th>Mode</th><th>Time</th></tr></thead><tbody id="history"></tbody></table></div>
+          <div class="panel-heading"><div><p class="eyebrow">SESSION LOG</p><h2>Recent results</h2></div><button id="refresh-history" class="quiet" type="button">Refresh</button></div>
+          <div class="table-wrap"><table><thead><tr><th>Session</th><th>Player</th><th>Actual</th><th>Target</th><th>Result</th><th>Time</th></tr></thead><tbody id="history"></tbody></table></div>
           <p id="history-empty" class="muted">No results recorded yet.</p>
         </section>
         <section class="panel audit-panel"><details><summary>Administrative action history</summary><ol id="audit-log"></ol></details></section>
         <section class="panel">
           <p class="eyebrow">ACCOUNT SECURITY</p><h2>Change admin password</h2>
-          <p class="muted">Use a password with at least 12 characters. Your current session stays signed in.</p>
+          <p class="muted">Passwords must be 4 or 5 characters long.</p>
           <form id="password-form" class="fields">
             <label>Current password<input id="current-password" type="password" autocomplete="current-password" required></label>
-            <label>New password<input id="new-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
-            <label>Confirm new password<input id="confirm-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+            <label>New password<input id="new-password" type="password" autocomplete="new-password" minlength="4" maxlength="5" required></label>
+            <label>Confirm new password<input id="confirm-password" type="password" autocomplete="new-password" minlength="4" maxlength="5" required></label>
             <div><button class="button button-secondary" type="submit">Update password</button><p id="password-message" class="feedback" aria-live="polite"></p></div>
           </form>
         </section>
       </section>
     </main>
-    <footer class="bottom"><span>Perfect Stop Challenge · private host controls</span><a href="/">Player display</a></footer>
+    <footer class="bottom"><span>Perfect Stop Challenge · private host controls</span><a href="/screen">Player display</a></footer>
   </div>
 </body>
 </html>

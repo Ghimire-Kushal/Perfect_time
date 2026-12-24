@@ -4,11 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#10111b">
-  <meta name="description" content="The Perfect Stop Challenge — stop the timer as close to the target as you can.">
+  <meta name="description" content="Live Perfect Stop Challenge — stop the timer as close to the target as you can.">
   <title>Perfect Stop Challenge</title>
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/responsive.css">
   <script src="/socket.io/socket.io.js" defer></script>
+  <script src="/game-logic.js" defer></script>
   <script src="/player.js" defer></script>
 </head>
 <body>
@@ -22,17 +23,21 @@
     </header>
     <main id="player" class="stage">
       <div class="target">Target <strong id="target">10.00s</strong></div>
-      <div class="display" id="timer" role="timer" aria-label="Elapsed seconds" aria-live="off">00<small>.00</small></div>
-      <div class="result" id="result" aria-live="polite">Ready?</div>
+      <div class="display" id="timer" role="timer" aria-label="Elapsed time in seconds and hundredths of a second" aria-live="off">00<small>.00</small></div>
+      <div class="result" id="result" aria-live="polite">Waiting for the host</div>
+      <div id="next-winner-notice" class="result" aria-live="polite"></div>
       <div class="actions">
         <button class="primary" id="play" type="button" disabled>START</button>
         <button class="reset" id="reset" type="button" disabled>Reset</button>
       </div>
-      <label class="participant-entry"><span class="hidden">Participant name (optional)</span><input id="participant" type="text" maxlength="60" autocomplete="off" placeholder="Participant name (optional)" aria-label="Participant name, optional"></label>
       <p class="screen-message" id="screen-message" aria-live="polite"></p>
       <p>Press <kbd>Space</kbd> to start or stop.</p>
     </main>
-    <footer class="bottom"><span id="rules">Stop as close to the target as you can.</span><span class="player-status">Session <strong id="session-code">------</strong></span><a href="/admin" target="_blank" rel="noopener">Host controls</a></footer>
+    <footer class="bottom">
+      <span id="rules">Stop as close to the target as you can.</span>
+      <span>Player <strong id="player-name"></strong> · Session <strong id="session-code">------</strong></span>
+      <button class="quiet" id="logout" type="button">Sign out</button>
+    </footer>
   </div>
 </body>
 </html>

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10111b">
+  <title>Sign in · Perfect Stop</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/responsive.css">
+  <script src="/login.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Perfect Stop home"><span class="mark" aria-hidden="true"></span>Perfect Stop</a>
+      <span class="connection"><i></i><span>Live game</span></span>
+    </header>
+    <main class="login-view">
+      <form id="login-form" class="panel login-panel hidden">
+        <p class="eyebrow">PLAYER & ADMIN PORTAL</p>
+        <h1>Sign in</h1>
+        <p class="muted">Use your account to join the live game or manage it.</p>
+        <label>Username<input id="login-username" type="text" minlength="3" maxlength="30" autocomplete="username" required></label>
+        <label>Password<input id="login-password" type="password" minlength="4" maxlength="5" autocomplete="current-password" required></label>
+        <button class="button button-primary full-width" type="submit">Sign in</button>
+        <button id="open-admin-reset" class="quiet full-width hidden" type="button">Reset admin password on this computer</button>
+        <p id="login-error" class="feedback" aria-live="polite"></p>
+      </form>
+      <form id="reset-admin-form" class="panel login-panel hidden">
+        <p class="eyebrow">LOCAL ADMIN RECOVERY</p>
+        <h1>Set a new admin password</h1>
+        <p class="muted">This changes admin sign-in and is available only from the host computer. Passwords must be 4 or 5 characters long.</p>
+        <label>Admin username<input id="reset-admin-username" type="text" minlength="3" maxlength="30" autocomplete="username" required></label>
+        <label>New password<input id="reset-admin-password" type="password" minlength="4" maxlength="5" autocomplete="new-password" required></label>
+        <label>Confirm password<input id="reset-admin-confirm" type="password" minlength="4" maxlength="5" autocomplete="new-password" required></label>
+        <button class="button button-primary full-width" type="submit">Save new admin password</button>
+        <button id="cancel-admin-reset" class="quiet full-width" type="button">Back to sign in</button>
+        <p id="reset-admin-error" class="feedback" aria-live="polite"></p>
+      </form>
+      <form id="setup-form" class="panel login-panel hidden">
+        <p class="eyebrow">FIRST-TIME SETUP · HOST COMPUTER ONLY</p>
+        <h1>Create admin account</h1>
+        <p class="muted">This one-time setup creates the administrator. The admin can then create separate player accounts.</p>
+        <label>Admin username<input id="setup-username" type="text" minlength="3" maxlength="30" autocomplete="username" required></label>
+        <label>Admin password<input id="setup-password" type="password" minlength="4" maxlength="5" autocomplete="new-password" required></label>
+        <label>Confirm password<input id="setup-confirm" type="password" minlength="4" maxlength="5" autocomplete="new-password" required></label>
+        <button class="button button-primary full-width" type="submit">Create admin account</button>
+        <p id="setup-error" class="feedback" aria-live="polite"></p>
+      </form>
+    </main>
+    <footer class="bottom"><span>Perfect Stop Challenge</span><span>Live on your local network</span></footer>
+  </div>
+</body>
+</html>

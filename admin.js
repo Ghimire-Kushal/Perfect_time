@@ -2,17 +2,13 @@
 
 (() => {
   const $ = (id) => document.getElementById(id);
-  const loginView = $("login-view");
-  const dashboard = $("dashboard");
+  const toleranceByDifficulty = { slow: 150, medium: 75, hard: 25 };
+  const { formatTime } = window.PerfectStop;
   let game = null;
   let socket = null;
   let offsetMs = 0;
   let pending = false;
-
-  function formatMs(ms) {
-    const cs = Math.max(0, Math.round(Number(ms || 0) / 10));
-    return `${String(Math.floor(cs / 100)).padStart(2, "0")}.${String(cs % 100).padStart(2, "0")}`;
-  }
+  let players = [];
 
   function message(id, text, kind = "") {
     const element = $(id);
@@ -23,62 +19,78 @@
   async function request(url, options = {}) {
     const response = await fetch(url, {
       ...options,
-      headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers },
+      headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...options.headers },
       credentials: "same-origin"
     });
     const result = await response.json();
+    if (response.status === 401) {
+      location.assign("/login");
+      throw new Error("Please sign in again.");
+    }
     if (!response.ok) throw new Error(result.error || `Request failed (${response.status}).`);
     return result;
   }
 
   function connection(online) {
     $("connection").className = `connection ${online ? "online" : "offline"}`;
-    $("connection").lastChild.textContent = online ? "Connected" : "Offline";
+    $("connection").querySelector("span").textContent = online ? "Connected" : "Reconnecting";
   }
 
-  function showDashboard() {
-    loginView.classList.add("hidden");
-    dashboard.classList.remove("hidden");
-    if (!socket) startSocket();
-  }
-
-  function showLogin() {
-    dashboard.classList.add("hidden");
-    loginView.classList.remove("hidden");
-    if (socket) {
-      socket.disconnect();
-      socket = null;
-    }
-  }
-
-  function syncFields() {
-    if (!game) return;
-    if (document.activeElement !== $("target")) $("target").value = (game.target_ms / 1000).toFixed(2);
-    if (document.activeElement !== $("tolerance")) $("tolerance").value = (game.tolerance_ms / 1000).toFixed(2);
-    $("mode").value = game.mode;
-    $("controls-enabled").checked = game.controls_enabled;
+  function fillWinnerOptions() {
+    const select = $("next-winner-player");
+    const selected = game?.next_winner_user_id ? String(game.next_winner_user_id) : "";
+    select.replaceChildren(new Option("Choose a player", ""));
+    players.forEach((player) => select.add(new Option(player.username, String(player.id))));
+    select.value = selected;
   }
 
   function render(next = game) {
     if (!next) return;
     game = next;
-    const isRunning = game.phase === "running";
-    const shown = isRunning ? Math.max(0, Date.now() + offsetMs - game.started_at) : game.actual_ms || 0;
-    $("session-name").textContent = `Game session`;
+    const running = game.phase === "running";
+    const done = game.phase === "done";
+    const target = game.round_target_ms ?? game.target_ms;
+    const shown = running ? Math.max(0, Date.now() + offsetMs - game.started_at) : game.actual_ms ?? 0;
+
     $("session-code").textContent = game.code;
-    $("host-timer").textContent = formatMs(shown);
-    $("host-target").textContent = `Target ${formatMs(game.round_target_ms ?? game.target_ms)}s`;
-    $("round-status").textContent = game.phase === "running" ? "Running" : game.phase === "done" ? (game.host_awarded ? "Host-awarded win" : "Round complete") : "Ready";
-    $("round-status").className = `status-pill${isRunning ? " running" : ""}`;
-    $("remote-start").disabled = pending || isRunning;
-    $("remote-stop").disabled = pending || !isRunning;
-    $("remote-reset").disabled = pending;
-    $("bonus-next").disabled = game.mode !== "host-assisted";
-    $("bonus-last").disabled = game.mode !== "host-assisted" || game.phase !== "done";
-    $("bonus-cancel").disabled = !game.bonus_pending;
-    $("bonus-status").textContent = game.bonus_pending ? `Bonus pending${game.bonus_participant ? ` for ${game.bonus_participant}` : ""}.` : "No bonus pending.";
-    if (document.activeElement !== $("result-participant")) $("result-participant").value = game.participant || "";
-    syncFields();
+    $("host-timer").textContent = formatTime(shown);
+    $("host-target").textContent = `Target ${formatTime(target)}s · ${game.difficulty}`;
+    $("round-status").textContent = running ? "Running" : done ? "Round complete" : "Ready";
+    $("round-status").className = `status-pill${running ? " running" : ""}`;
+    $("remote-start").disabled = pending || running;
+    $("remote-stop").disabled = pending || !running;
+    $("remote-reset").disabled = pending || (!running && !done);
+    if (document.activeElement !== $("target")) $("target").value = String(game.target_ms / 1000);
+    $("difficulty").value = game.difficulty;
+    $("mode").value = game.mode;
+    $("controls-enabled").checked = game.controls_enabled;
+    $("current-result").textContent = done
+      ? `${game.participant || "Player"} · ${game.host_awarded ? "Host-awarded win" : "Round complete"}`
+      : "";
+    fillWinnerOptions();
+    $("award-next").disabled = pending || running || players.length === 0;
+    $("cancel-next-winner").disabled = pending || running || !game.next_winner_user_id;
+    $("winner-status").textContent = game.next_winner_name
+      ? `Host-awarded win selected for ${game.next_winner_name}. This is visible to players.`
+      : "No next winner selected.";
+  }
+
+  async function loadPlayers() {
+    const { players: available } = await request("/api/admin/players");
+    players = available;
+    const body = $("players");
+    body.replaceChildren();
+    players.forEach((player) => {
+      const row = document.createElement("tr");
+      const username = document.createElement("td");
+      username.textContent = player.username;
+      const created = document.createElement("td");
+      created.textContent = new Date(player.created_at).toLocaleDateString();
+      row.append(username, created);
+      body.append(row);
+    });
+    fillWinnerOptions();
+    if (game) render();
   }
 
   async function loadHistory() {
@@ -87,15 +99,14 @@
       const body = $("history");
       body.replaceChildren();
       $("history-empty").classList.toggle("hidden", results.length > 0);
-      for (const result of results) {
+      results.forEach((result) => {
         const row = document.createElement("tr");
         const values = [
           result.session_code,
-          result.participant,
-          `${Number(result.actual_ms).toFixed(3)} ms`,
-          `${Number(result.official_ms).toFixed(3)} ms${result.adjustment_ms ? ` (${result.adjustment_ms > 0 ? "+" : ""}${Number(result.adjustment_ms).toFixed(3)})` : ""}`,
-          result.outcome === "host-awarded" ? "Host-awarded" : result.outcome,
-          result.mode === "host-assisted" ? "Host-assisted" : "Fair",
+          result.username || result.participant,
+          `${formatTime(result.actual_ms)}s`,
+          `${formatTime(result.target_ms)}s`,
+          result.host_awarded ? "Host-awarded" : result.outcome,
           new Date(result.created_at).toLocaleString()
         ];
         values.forEach((value, index) => {
@@ -105,7 +116,7 @@
           row.append(cell);
         });
         body.append(row);
-      }
+      });
     } catch (error) {
       message("settings-message", error.message, "error");
     }
@@ -122,29 +133,35 @@
         list.append(item);
       });
     } catch (error) {
-      message("result-message", error.message, "error");
+      message("settings-message", error.message, "error");
     }
+  }
+
+  async function loadCurrentGame() {
+    const [{ game: current }, user] = await Promise.all([
+      request("/api/admin/session"),
+      fetch("/api/auth/me").then((response) => response.json())
+    ]);
+    $("admin-name").textContent = user.username;
+    render(current);
+    if (socket?.connected) socket.emit("admin:join", { session_id: current.id }, () => {});
   }
 
   function startSocket() {
     socket = io({ transports: ["websocket", "polling"], reconnection: true, reconnectionDelayMax: 5000 });
-    socket.on("connect", async () => {
+    socket.on("connect", () => {
       connection(true);
-      try {
-        const { game: current } = await request("/api/admin/session");
-        render(current);
-        socket.emit("admin:join", { session_id: current.id }, (reply) => {
-          if (!reply?.ok) message("settings-message", reply?.error || "Could not subscribe to game updates.", "error");
-        });
-      } catch (error) {
-        if (error.message.includes("Authentication")) showLogin();
-        else message("settings-message", error.message, "error");
-      }
+      socket.emit("clock:sync", { client_sent: performance.now() }, (reply) => {
+        const received = performance.now();
+        offsetMs = reply.server_time - (performance.timeOrigin + (reply.client_sent + received) / 2);
+      });
+      loadCurrentGame().catch((error) => message("settings-message", error.message, "error"));
     });
     socket.on("disconnect", () => connection(false));
     socket.on("clock:sync", () => {
       socket.emit("clock:sync", { client_sent: performance.now() }, (reply) => {
-        offsetMs = reply.server_time - (performance.timeOrigin + (reply.client_sent + performance.now()) / 2);
+        const received = performance.now();
+        offsetMs = reply.server_time - (performance.timeOrigin + (reply.client_sent + received) / 2);
       });
     });
     socket.on("game:active", (next) => {
@@ -156,148 +173,112 @@
     socket.on("admin:history-changed", () => { loadHistory(); loadAudit(); });
   }
 
-  async function action(name, extra = {}) {
+  function action(name, extra = {}) {
     if (!game || !socket?.connected || pending) return;
     pending = true;
     render();
     socket.emit("admin:action", { action: name, session_id: game.id, ...extra }, (reply) => {
       pending = false;
       if (!reply?.ok) {
-        message("result-message", reply?.error || "The action failed.", "error");
+        message("settings-message", reply?.error || "The action failed.", "error");
         render();
         return;
       }
       render(reply.game);
-      if (["bonus-last", "host-win", "adjust-result", "stop"].includes(name)) loadHistory();
-      if (name === "reset-settings") {
-        message("settings-message", "Game settings reset.", "success");
-        syncFields();
-      }
-      if (["bonus-next", "bonus-cancel", "bonus-last", "host-win"].includes(name)) {
-        if (name !== "bonus-next" || !reply.game.bonus_pending) {
-          message("bonus-status", name === "bonus-cancel" ? "Pending bonus cancelled." : "Host win recorded.", "success");
-        }
-      }
-      if (name === "adjust-result") message("result-message", "Official result updated. Actual time remains unchanged.", "success");
+      if (["stop", "award-next", "cancel-next-winner"].includes(name)) loadHistory();
       loadAudit();
     });
   }
 
-  $("login-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    message("login-error", "");
-    try {
-      await request("/api/auth/login", { method: "POST", body: JSON.stringify({ password: $("password").value }) });
-      $("password").value = "";
-      showDashboard();
-      const { game: current } = await request("/api/admin/session");
-      render(current);
-      await Promise.all([loadHistory(), loadAudit()]);
-    } catch (error) {
-      message("login-error", error.message, "error");
-    }
-  });
   $("logout").addEventListener("click", async () => {
     try {
       await request("/api/auth/logout", { method: "POST", body: "{}" });
-      game = null;
-      showLogin();
+      socket?.disconnect();
+      location.assign("/login");
     } catch (error) {
-      message("result-message", error.message, "error");
+      message("settings-message", error.message, "error");
     }
   });
   $("password-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const newPassword = $("new-password").value;
-    if (newPassword !== $("confirm-password").value) {
-      return message("password-message", "New password and confirmation do not match.", "error");
-    }
+    if (newPassword !== $("confirm-password").value) return message("password-message", "Passwords do not match.", "error");
     try {
       await request("/api/auth/password", {
         method: "POST",
         body: JSON.stringify({ currentPassword: $("current-password").value, newPassword })
       });
       $("password-form").reset();
-      message("password-message", "Password updated successfully.", "success");
+      message("password-message", "Password updated.", "success");
     } catch (error) {
       message("password-message", error.message, "error");
     }
   });
   $("save-settings").addEventListener("click", async () => {
-    const targetSeconds = Number($("target").value);
-    const toleranceSeconds = Number($("tolerance").value);
-    if (!Number.isFinite(targetSeconds) || targetSeconds < 0.01 || targetSeconds > 3600 ||
-        !Number.isFinite(toleranceSeconds) || toleranceSeconds < 0 || toleranceSeconds > 10) {
-      return message("settings-message", "Target must be 0.01–3600 seconds and tolerance 0–10 seconds.", "error");
+    const seconds = Number($("target").value);
+    if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) {
+      return message("settings-message", "Enter a whole number of seconds between 1 and 3600.", "error");
     }
     try {
-      const { game: updated } = await request("/api/admin/settings", {
+      const settings = await request("/api/admin/settings", {
         method: "PUT",
         body: JSON.stringify({
-          target_ms: Math.round(targetSeconds * 1000),
-          tolerance_ms: Math.round(toleranceSeconds * 1000),
+          target_ms: seconds * 1000,
+          tolerance_ms: toleranceByDifficulty[$("difficulty").value],
           mode: $("mode").value,
           controls_enabled: $("controls-enabled").checked
         })
       });
-      render(updated);
-      message("settings-message", "Settings saved. Changes apply to the next round.", "success");
+      render(settings.game);
+      message("settings-message", "Settings saved for the next round.", "success");
       loadAudit();
     } catch (error) {
       message("settings-message", error.message, "error");
     }
   });
-  document.querySelectorAll("[data-target]").forEach((button) => button.addEventListener("click", () => {
-    $("target").value = button.dataset.target;
-  }));
+  document.querySelectorAll("[data-target]").forEach((button) => {
+    button.addEventListener("click", () => { $("target").value = button.dataset.target; });
+  });
   $("remote-start").addEventListener("click", () => action("start"));
   $("remote-stop").addEventListener("click", () => action("stop"));
   $("remote-reset").addEventListener("click", () => action("reset"));
-  $("new-session").addEventListener("click", async () => {
-    if (!game) return;
+  $("award-next").addEventListener("click", () => {
+    const userId = Number($("next-winner-player").value);
+    if (!Number.isInteger(userId)) return message("winner-status", "Create and select a player account first.", "error");
+    action("award-next", { user_id: userId });
+  });
+  $("cancel-next-winner").addEventListener("click", () => action("cancel-next-winner"));
+  $("create-player-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
     try {
-      const { game: next } = await request("/api/admin/sessions", {
+      const { player } = await request("/api/admin/players", {
         method: "POST",
         body: JSON.stringify({
-          target_ms: game.target_ms, tolerance_ms: game.tolerance_ms,
-          mode: game.mode, controls_enabled: game.controls_enabled
+          username: $("new-player-username").value.trim(),
+          password: $("new-player-password").value
         })
       });
-      render(next);
-      socket.emit("admin:join", { session_id: next.id }, () => {});
-      message("settings-message", "New game session created.", "success");
-      await Promise.all([loadHistory(), loadAudit()]);
+      $("create-player-form").reset();
+      message("player-message", `Created player account ${player.username}.`, "success");
+      await loadPlayers();
     } catch (error) {
-      message("settings-message", error.message, "error");
+      message("player-message", error.message, "error");
     }
   });
-  $("reset-settings").addEventListener("click", () => action("reset-settings"));
-  $("bonus-next").addEventListener("click", () => action("bonus-next", { participant: $("participant").value.trim() }));
-  $("bonus-cancel").addEventListener("click", () => action("bonus-cancel"));
-  $("bonus-last").addEventListener("click", () => action("bonus-last", { participant: $("participant").value.trim() }));
-  $("adjust-result").addEventListener("click", () => {
-    const official = Number($("official-time").value);
-    if (!Number.isFinite(official)) return message("result-message", "Enter an official result in milliseconds.", "error");
-    action("adjust-result", { official_ms: official, participant: $("result-participant").value.trim() });
-  });
-  $("admin-win").addEventListener("click", () => action("host-win", { participant: $("result-participant").value.trim() }));
   $("refresh-history").addEventListener("click", loadHistory);
 
-  fetch("/api/auth/me", { credentials: "same-origin" })
+  fetch("/api/auth/me")
     .then((response) => response.json())
-    .then(async ({ authenticated }) => {
-      if (!authenticated) return showLogin();
-      showDashboard();
-      const { game: current } = await request("/api/admin/session");
-      render(current);
-      await Promise.all([loadHistory(), loadAudit()]);
+    .then((user) => {
+      if (user.role !== "admin") return location.assign("/login");
+      $("admin-name").textContent = user.username;
+      startSocket();
+      Promise.all([loadPlayers(), loadHistory(), loadAudit()])
+        .catch((error) => message("settings-message", error.message, "error"));
     })
-    .catch((error) => {
-      showLogin();
-      message("login-error", error.message, "error");
-    });
+    .catch((error) => message("settings-message", error.message, "error"));
 
   setInterval(() => {
-    if (game?.phase === "running") $("host-timer").textContent = formatMs(Date.now() + offsetMs - game.started_at);
+    if (game?.phase === "running") $("host-timer").textContent = formatTime(Date.now() + offsetMs - game.started_at);
   }, 10);
 })();
